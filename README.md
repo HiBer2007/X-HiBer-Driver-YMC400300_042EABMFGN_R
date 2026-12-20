@@ -148,8 +148,8 @@ tty.Present(true);                                 // 流式写两平面 + 全�
 `Terminal` 只保存字符栅格（默认 `line_gap=1px`，8×8 字体 → 行距 9px → 50×33 栅格），不保存 30KB 位图。`Present()` 先渲染 Primary 逐行流入
 RAM 0x24，再渲染 Accent 逐行流入 RAM 0x26；栈上仅需一行 50 字节（TextLib 内部 80 字节上限）。
 典型 STM32F103C8T6 全镜像（本工程 App + 库 + HAL，Debug）：
-接入多尺寸驱动集并改用 TextLib 0.2.0 轻量后端后，本工程 Debug 为
-FLASH **35,408 B / 64 KB**，RAM **10,488 B / 20 KB**（含 7.4KB 字符栅格）；
+接入多尺寸驱动集并改用 TextLib 0.3.0 原生字库/轻量后端后，本工程 Debug 为
+FLASH **63,260 B / 64 KB（96.53%）**，RAM **10,488 B / 20 KB（含 7.4KB 字符栅格）**；
 具体数字随链接的驱动集略有变化，以主工程构建日志为准。
 
 注意：`Present(false)` 只写 RAM 不刷新玻璃；`Present(true)` 才调用 `Refresh()`。
