@@ -432,7 +432,7 @@ void TestTerminalIntegration()
 
   static Terminal tty; /* 结构体约 7.5KB，避免放在主机测试栈上只是习惯 */
   CHECK(tty.Begin(&display) == XH_STATUS_OK);
-  CHECK(tty.Columns() == 50u && tty.Rows() == 37u);
+  CHECK(tty.Columns() == 50u && tty.Rows() == 33u);
   tty << "\x1b[2J\x1b[HHello \x1b[31mRED\x1b[0m";
   CHECK(tty.Present(false) == XH_STATUS_OK);
 
