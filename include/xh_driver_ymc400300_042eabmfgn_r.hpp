@@ -20,7 +20,7 @@
  *   static XH::TEXT::v1::Terminal tty;          // 建议 static/全局（约 7.5KB）
  *   display.Init();
  *   tty.Begin(&display);                        // display 是 BitmapSink
- *   tty.out() << "\x1b[2J\x1b[H\x1b[31mHello\x1b[0m\r\n";
+ *   tty << "\x1b[2J\x1b[H\x1b[31mHello\x1b[0m\r\n";
  *   tty.Present(true);                          // 流式渲染两平面并刷新
  * @endcode
  */

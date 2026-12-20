@@ -47,12 +47,8 @@ XH_Status Driver_YMC400300_042EABMFGN_R::Init()
     return status;
   }
 
-  /* 软复位 0x12，SSD1683 原生 OTP 波形由后续刷新命令加载。 */
-  status = controller_.WriteCommand(0x12u);
-  if (!IsOk(status)) {
-    return status;
-  }
-  status = controller_.WaitBusy();
+  /* 软复位 0x12 + 固定 10ms + BUSY，严格按 SSD1683 Rev1.0 9.1 Step 2。 */
+  status = controller_.SoftReset();
   if (!IsOk(status)) {
     return status;
   }
@@ -68,18 +64,7 @@ XH_Status Driver_YMC400300_042EABMFGN_R::Init()
       return status;
     }
   }
-  /* 边框波形。 */
-  status = controller_.WriteCommandData(0x3Cu, &cfg_.border_waveform, 1u);
-  if (!IsOk(status)) {
-    return status;
-  }
-  /* 使用芯片内置温度传感器。 */
-  const uint8_t temp_sensor = 0x80u;
-  status = controller_.WriteCommandData(0x18u, &temp_sensor, 1u);
-  if (!IsOk(status)) {
-    return status;
-  }
-  /* 数据入口：X 自增、Y 自增（0x03）。 */
+  /* SSD1683 Rev1.0 9.1 Step 3：0x01 → 0x11 → RAM 窗口 0x44/0x45/0x4E/0x4F → 0x3C。 */
   status = controller_.SetDataEntryMode(0x03u);
   if (!IsOk(status)) {
     return status;
@@ -87,6 +72,16 @@ XH_Status Driver_YMC400300_042EABMFGN_R::Init()
   /* 全屏 RAM 窗口：列字节 0..49，行 0..299；游标回 (0,0)。 */
   status = controller_.SetRamArea(0u, static_cast<uint8_t>(kRamWidthBytes - 1u),
                                   0u, static_cast<uint16_t>(kHeight - 1u));
+  if (!IsOk(status)) {
+    return status;
+  }
+  status = controller_.WriteCommandData(0x3Cu, &cfg_.border_waveform, 1u);
+  if (!IsOk(status)) {
+    return status;
+  }
+  /* 9.1 Step 4 的温度来源：芯片内置温度传感器（3-color OTP LUT 使用）。 */
+  const uint8_t temp_sensor = 0x80u;
+  status = controller_.WriteCommandData(0x18u, &temp_sensor, 1u);
   if (!IsOk(status)) {
     return status;
   }

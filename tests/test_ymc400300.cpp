@@ -433,7 +433,7 @@ void TestTerminalIntegration()
   static Terminal tty; /* 结构体约 7.5KB，避免放在主机测试栈上只是习惯 */
   CHECK(tty.Begin(&display) == XH_STATUS_OK);
   CHECK(tty.Columns() == 50u && tty.Rows() == 37u);
-  tty.out() << "\x1b[2J\x1b[HHello \x1b[31mRED\x1b[0m";
+  tty << "\x1b[2J\x1b[HHello \x1b[31mRED\x1b[0m";
   CHECK(tty.Present(false) == XH_STATUS_OK);
 
   const std::vector<uint8_t> bw = CollectRam(r.fake, 0x24u);
@@ -484,7 +484,7 @@ void TestTerminalIntegration()
   CHECK(!tty.Dirty());
 
   /* 文本更新 -> Present(false) -> 再次刷新可直接用已写入 RAM 的帧 */
-  tty.out() << "\r\n\x1b[33mY\x1b[0m";
+  tty << "\r\n\x1b[33mY\x1b[0m";
   CHECK(tty.Present(false) == XH_STATUS_OK);
   CHECK(!tty.Dirty());
   CHECK(tty.Dirty() == false);

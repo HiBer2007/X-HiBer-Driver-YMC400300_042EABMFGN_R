@@ -21,7 +21,9 @@
 3. 三色刷新序列 `0xF7`，休眠 `0x10/0x03`；参考项目实测该屏全刷约 9.4 s，
    通用三色 4.2 寸通常在 10~25 s，本驱动默认 BUSY 超时 30 s。
 
-> **未在实物上联调**：主机测试与 STM32F103 交叉编译已通过，但本仓库不声称已在玻璃上点亮。
+> **实物联调尚未通过**：主机测试与 STM32F103 交叉编译已通过；在已连接的 STM32F103C8
+> + DAP + CH340 实板上，HAL/DMA 传输完成但 BUSY 始终未拉高，严格忙周期检查返回
+> `XH_STATUS_TIMEOUT`，屏幕无文字，因此本仓库不声称已在玻璃上点亮。
 > 若实际面板批次需要专用 LUT/VCOM/时序，请以厂商初始化代码替换/扩展现有初始化表。
 > 不要假设所有 400×300 三色玻璃共用同一套 LUT。
 
@@ -136,16 +138,18 @@ static XH::TEXT::v1::Terminal tty;                 // 约 7.5KB，别放任务�
 
 display.Init();
 tty.Begin(&display);                               // display 是 BitmapSink
-tty.out() << "\x1b[2J\x1b[H"
-          << "\x1b[4mTitle\x1b[0m\r\n"
-          << "\x1b[31mRED\x1b[0m / BLACK\r\n";
+tty << "\x1b[2J\x1b[H"
+    << "\x1b[4mTitle\x1b[0m\r\n"
+    << "\x1b[31mRED\x1b[0m / BLACK\r\n";
 tty.Present(true);                                 // 流式写两平面 + 全刷
 ```
 
 `Terminal` 只保存 50×37 字符栅格，不保存 30KB 位图。`Present()` 先渲染 Primary 逐行流入
 RAM 0x24，再渲染 Accent 逐行流入 RAM 0x26；栈上仅需一行 50 字节（TextLib 内部 80 字节上限）。
 典型 STM32F103C8T6 全镜像（本工程 App + 库 + HAL，Debug）：
-FLASH **30,996 B / 64 KB**，RAM **10,464 B / 20 KB**（含 7.4KB 字符栅格）。
+接入多尺寸驱动集并改用 TextLib 0.2.0 轻量后端后，本工程 Debug 为
+FLASH **35,272 B / 64 KB**，RAM **10,488 B / 20 KB**（含 7.4KB 字符栅格）；
+具体数字随链接的驱动集略有变化，以主工程构建日志为准。
 
 注意：`Present(false)` 只写 RAM 不刷新玻璃；`Present(true)` 才调用 `Refresh()`。
 单独修改 `tty` 内容不会自动刷新。三色 SSD1683 面板不做局刷/快刷封装，避免错误 LUT 导致残影。
@@ -154,7 +158,7 @@ FLASH **30,996 B / 64 KB**，RAM **10,464 B / 20 KB**（含 7.4KB 字符栅格�
 
 主机测试 `tests/test_ymc400300.cpp` 用假 SPI/GPIO 后端 + 假 BUSY 时间：
 
-- 校验 `Init()` 命令顺序与参数（0x12/0x01/0x3C/0x18/0x11/0x44/0x45/0x4E/0x4F）及 200/2/200 ms 复位；
+- 校验 `Init()` 命令顺序与参数（硬件复位 → 0x12 + 10ms → 0x01 → 0x11 → 0x44/0x45/0x4E/0x4F → 0x3C → 0x18）及 200/2/200 ms 复位；
 - 校验白/黑/Accent 三色清屏的两平面 15000 字节内容与 `0x22=0xF7 → 0x20` 刷新；
 - 校验 Primary 逐字节取反、Accent 原相，以及 300 行顺序、长度/提前结束错误；
 - 校验 Auto/Blocking DMA 选择、休眠与重新初始化；
