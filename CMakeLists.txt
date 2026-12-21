@@ -16,6 +16,7 @@ project(X-HiBer-Driver-YMC400300_042EABMFGN_R VERSION 0.1.0 LANGUAGES CXX)
 set(XH_YMC400300_LIB_TYPE "OBJECT" CACHE STRING "library type: OBJECT or STATIC")
 set_property(CACHE XH_YMC400300_LIB_TYPE PROPERTY STRINGS OBJECT STATIC)
 option(XH_YMC400300_BUILD_TESTS "Build host unit tests" OFF)
+option(XH_YMC400300_ENABLE_PARTIAL "Enable experimental partial-window refresh API (OFF: no fast partial on tested BWR glass)" OFF)
 set(XH_SSD1683_ROOT "${CMAKE_CURRENT_SOURCE_DIR}/../X-HiBer-Driver-SSD1683" CACHE PATH "SSD1683 driver root")
 set(XH_TEXT_LIB_ROOT "${CMAKE_CURRENT_SOURCE_DIR}/../X-HiBer-Module-TextLib" CACHE PATH "TextLib root")
 
@@ -57,6 +58,9 @@ set_target_properties(xhiber_ymc400300 PROPERTIES
 target_compile_definitions(xhiber_ymc400300 PUBLIC
     XH_YMC400300_VERSION_STRING="${PROJECT_VERSION}"
 )
+if(XH_YMC400300_ENABLE_PARTIAL)
+    target_compile_definitions(xhiber_ymc400300 PUBLIC XH_YMC400300_ENABLE_PARTIAL=1)
+endif()
 
 if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
     target_compile_options(xhiber_ymc400300 PRIVATE -Wall -Wextra -Wpedantic)

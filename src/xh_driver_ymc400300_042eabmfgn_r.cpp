@@ -91,6 +91,7 @@ XH_Status Driver_YMC400300_042EABMFGN_R::Init()
   }
   active_layer_ = -1;
   rows_written_ = 0u;
+  partial_baseline_ready_ = false;
   inited_ = true;
   asleep_ = false;
   return XH_STATUS_OK;
@@ -124,6 +125,7 @@ XH_Status Driver_YMC400300_042EABMFGN_R::FillRam(uint8_t command, uint8_t value)
 
 XH_Status Driver_YMC400300_042EABMFGN_R::Clear(XH::TEXT::v1::TextColor color, bool refresh)
 {
+  partial_baseline_ready_ = false;
   if (!inited_ || asleep_) {
     return XH_STATUS_STATE_ERR;
   }
@@ -149,6 +151,7 @@ XH_Status Driver_YMC400300_042EABMFGN_R::Clear(XH::TEXT::v1::TextColor color, bo
 
 XH_Status Driver_YMC400300_042EABMFGN_R::Refresh()
 {
+  partial_baseline_ready_ = false;
   if (!inited_ || asleep_) {
     return XH_STATUS_STATE_ERR;
   }
@@ -157,6 +160,214 @@ XH_Status Driver_YMC400300_042EABMFGN_R::Refresh()
   }
   return controller_.Refresh(cfg_.refresh_sequence, cfg_.refresh_timeout_ms);
 }
+
+#if XH_YMC400300_ENABLE_PARTIAL
+/* 实验性部分刷新：在本 YMC 三色玻璃上有效但耗时约15.25s≈全刷，默认不编译。 */
+XH_Status Driver_YMC400300_042EABMFGN_R::PreparePartialBaseline(const uint8_t *bw_rows,
+                                                               uint32_t len)
+{
+  partial_baseline_ready_ = false;
+  if (!inited_ || asleep_) {
+    return XH_STATUS_STATE_ERR;
+  }
+  if (active_layer_ >= 0) {
+    return XH_STATUS_BUSY;
+  }
+  if (bw_rows == nullptr) {
+    return XH_STATUS_ARG_ERR;
+  }
+  if (len < static_cast<uint32_t>(kPlaneBytes)) {
+    return XH_STATUS_SIZE_ERR;
+  }
+  XH_Status status = controller_.SetDataEntryMode(0x03u);
+  if (!IsOk(status)) {
+    return status;
+  }
+  status = controller_.SetRamArea(0u, static_cast<uint8_t>(kRamWidthBytes - 1u),
+                                  0u, static_cast<uint16_t>(kHeight - 1u));
+  if (!IsOk(status)) {
+    return status;
+  }
+  status = controller_.BeginStream(0x26u);
+  if (!IsOk(status)) {
+    return status;
+  }
+  for (uint16_t y = 0u; y < kHeight; ++y) {
+    status = controller_.StreamData(bw_rows + static_cast<uint32_t>(y) * kRamWidthBytes,
+                                    kRamWidthBytes);
+    if (!IsOk(status)) {
+      (void)controller_.EndStream();
+      return status;
+    }
+  }
+  status = controller_.EndStream();
+  if (IsOk(status)) {
+    partial_baseline_ready_ = true;
+  }
+  return status;
+}
+
+XH_Status Driver_YMC400300_042EABMFGN_R::PreparePartialBaseline(PartialRowProvider provider,
+                                                               void *ctx)
+{
+  partial_baseline_ready_ = false;
+  if (!inited_ || asleep_) {
+    return XH_STATUS_STATE_ERR;
+  }
+  if (active_layer_ >= 0) {
+    return XH_STATUS_BUSY;
+  }
+  if (provider == nullptr) {
+    return XH_STATUS_ARG_ERR;
+  }
+  XH_Status status = controller_.SetDataEntryMode(0x03u);
+  if (!IsOk(status)) {
+    return status;
+  }
+  status = controller_.SetRamArea(0u, static_cast<uint8_t>(kRamWidthBytes - 1u),
+                                  0u, static_cast<uint16_t>(kHeight - 1u));
+  if (!IsOk(status)) {
+    return status;
+  }
+  status = controller_.BeginStream(0x26u);
+  if (!IsOk(status)) {
+    return status;
+  }
+  uint8_t row[kRamWidthBytes];
+  for (uint16_t y = 0u; y < kHeight; ++y) {
+    std::memset(row, 0xFF, sizeof(row));
+    if (!provider(ctx, y, row, sizeof(row))) {
+      (void)controller_.EndStream();
+      return XH_STATUS_ARG_ERR;
+    }
+    status = controller_.StreamData(row, sizeof(row));
+    if (!IsOk(status)) {
+      (void)controller_.EndStream();
+      return status;
+    }
+  }
+  status = controller_.EndStream();
+  if (IsOk(status)) {
+    partial_baseline_ready_ = true;
+  }
+  return status;
+}
+
+XH_Status Driver_YMC400300_042EABMFGN_R::RefreshPartial(
+    uint16_t x, uint16_t y, uint16_t w, uint16_t h,
+    const uint8_t *bw_rows, uint32_t len, uint32_t row_stride)
+{
+  return RefreshPartial(x, y, w, h, bw_rows, len, row_stride, PartialOptions{});
+}
+
+XH_Status Driver_YMC400300_042EABMFGN_R::RefreshPartial(
+    uint16_t x, uint16_t y, uint16_t w, uint16_t h,
+    const uint8_t *bw_rows, uint32_t len, uint32_t row_stride,
+    const PartialOptions &options)
+{
+  const bool had_baseline = partial_baseline_ready_;
+  partial_baseline_ready_ = false;
+  if (!inited_ || asleep_) {
+    return XH_STATUS_STATE_ERR;
+  }
+  if (active_layer_ >= 0) {
+    return XH_STATUS_BUSY;
+  }
+  if ((bw_rows == nullptr) || (w == 0u) || (h == 0u) ||
+      ((x & 7u) != 0u) || ((w & 7u) != 0u) ||
+      (static_cast<uint32_t>(x) + w > kWidth) ||
+      (static_cast<uint32_t>(y) + h > kHeight)) {
+    return XH_STATUS_ARG_ERR;
+  }
+  /* 0x21 byte1：0x00=两个 RAM 参与（RED 作旧帧参照）；0x40=旁路 RED（只画 BW）。 */
+  if (((options.update_ctrl1_a != 0x00u) && (options.update_ctrl1_a != 0x40u)) ||
+      (options.update_ctrl1_b != 0x00u)) {
+    return XH_STATUS_ARG_ERR;
+  }
+  if (!had_baseline) {
+    return XH_STATUS_STATE_ERR;
+  }
+  const uint32_t row_bytes = static_cast<uint32_t>(w / 8u);
+  const uint32_t stride = (row_stride == 0u) ? row_bytes : row_stride;
+  if (stride < row_bytes) {
+    return XH_STATUS_ARG_ERR;
+  }
+  const uint64_t required = static_cast<uint64_t>(h - 1u) * stride + row_bytes;
+  if (static_cast<uint64_t>(len) < required) {
+    return XH_STATUS_SIZE_ERR;
+  }
+  const uint8_t x_start = static_cast<uint8_t>(x / 8u);
+  const uint8_t x_end = static_cast<uint8_t>(x_start + row_bytes - 1u);
+  const uint16_t y_end = static_cast<uint16_t>(y + h - 1u);
+
+  auto send_region = [&](uint8_t command) -> XH_Status {
+    XH_Status st = controller_.SetDataEntryMode(0x03u);
+    if (!IsOk(st)) {
+      return st;
+    }
+    st = controller_.SetRamArea(x_start, x_end, y, y_end);
+    if (!IsOk(st)) {
+      return st;
+    }
+    st = controller_.BeginStream(command);
+    if (!IsOk(st)) {
+      return st;
+    }
+    for (uint16_t row = 0u; row < h; ++row) {
+      st = controller_.StreamData(bw_rows + static_cast<uint32_t>(row) * stride, row_bytes);
+      if (!IsOk(st)) {
+        (void)controller_.EndStream();
+        return st;
+      }
+    }
+    return controller_.EndStream();
+  };
+
+  /* 1) 新图写入 BW RAM 的局部窗口；RED RAM 保留上一帧黑白图作转场基准。 */
+  XH_Status status = send_region(0x24u);
+  if (!IsOk(status)) {
+    return status;
+  }
+  if (options.set_border_waveform) {
+    status = controller_.WriteCommandData(0x3Cu, &options.border_waveform, 1u);
+    if (!IsOk(status)) {
+      return status;
+    }
+  }
+  const uint8_t ctrl1[2] = {options.update_ctrl1_a, options.update_ctrl1_b};
+  status = controller_.WriteCommandData(0x21u, ctrl1, 2u);
+  if (!IsOk(status)) {
+    return status;
+  }
+  /* 2) 0x22=0xFF(Mode2 黑白 LUT)+0x20：仅此时窗口决定局部驱动范围。 */
+  status = controller_.Refresh(options.update_sequence, options.timeout_ms);
+  if (!IsOk(status)) {
+    return status;
+  }
+  /* 3) 刷新完成后，把刚显示的新图写入当前窗口的 RED RAM，供下一次局部刷新作参照。 */
+  if (options.update_red_baseline) {
+    status = send_region(0x26u);
+    if (!IsOk(status)) {
+      return status;
+    }
+  } else {
+    partial_baseline_ready_ = true;
+    return XH_STATUS_OK;
+  }
+  /* 4) 恢复全屏 RAM 地址窗口，便于后续普通渲染/全刷。 */
+  status = controller_.SetDataEntryMode(0x03u);
+  if (!IsOk(status)) {
+    return status;
+  }
+  status = controller_.SetRamArea(0u, static_cast<uint8_t>(kRamWidthBytes - 1u),
+                                  0u, static_cast<uint16_t>(kHeight - 1u));
+  if (!IsOk(status)) {
+    return status;
+  }
+  partial_baseline_ready_ = true;
+  return XH_STATUS_OK;
+}
+#endif /* XH_YMC400300_ENABLE_PARTIAL */
 
 XH_Status Driver_YMC400300_042EABMFGN_R::Sleep()
 {
@@ -169,12 +380,14 @@ XH_Status Driver_YMC400300_042EABMFGN_R::Sleep()
   const XH_Status status = controller_.DeepSleep(cfg_.sleep_mode);
   if (IsOk(status)) {
     asleep_ = true;
+    partial_baseline_ready_ = false;
   }
   return status;
 }
 
 XH_Status Driver_YMC400300_042EABMFGN_R::BeginLayer(XH::TEXT::v1::BitmapLayer layer)
 {
+  partial_baseline_ready_ = false;
   if (!inited_ || asleep_) {
     return XH_STATUS_STATE_ERR;
   }

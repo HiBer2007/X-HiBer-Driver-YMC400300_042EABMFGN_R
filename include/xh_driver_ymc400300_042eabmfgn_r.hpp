@@ -33,6 +33,9 @@
 #ifndef XH_YMC400300_VERSION_STRING
 #define XH_YMC400300_VERSION_STRING "0.1.0"
 #endif
+#ifndef XH_YMC400300_ENABLE_PARTIAL
+#define XH_YMC400300_ENABLE_PARTIAL 0
+#endif
 
 namespace XH {
 namespace EPD {
@@ -73,6 +76,26 @@ class Driver_YMC400300_042EABMFGN_R : public XH::TEXT::v1::BitmapSink {
     bool send_driver_output_control = true; /**< 初始化是否显式写 0x01=299 gate */
   };
 
+#if XH_YMC400300_ENABLE_PARTIAL
+  /**
+   * @brief 单次局部刷新参数（SSD1683 Mode2 / 0x22=0xFF，仅黑白波形）。
+   *
+   * 依据 SSD1683 Rev1.0 0x21/0x22 寄存器、GDEY042T81 公开 Linux 驱动的
+   * 2026-12-21 实测：默认采用 GxEPD2 GDEY042Z98::refresh_bw 的0x22=DC，
+   * 保持初始化边框05、0x21=00。本 YMC 三色玻璃窗口 B/W 结果正确，但耗
+   * 时15.25s≈全刷，不支持快速局部刷新；因此 API 默认编译关闭。
+   */
+  struct PartialOptions {
+    uint8_t border_waveform = 0x80u;
+    bool set_border_waveform = false; /**< 保持 Init 的05，与0xDC参考序列一致 */
+    uint8_t update_ctrl1_a = 0x00u; /**< 0x21 byte1：0x00 两个 RAM 均参与（RED=旧帧基准） */
+    uint8_t update_ctrl1_b = 0x00u;
+    uint8_t update_sequence = 0xDCu; /**< GDEY042Z98 refresh_bw 序列；本屏慢波形 */
+    uint32_t timeout_ms = 30000u;    /**< 本屏实测约15.25s，超时同全刷量级 */
+    bool update_red_baseline = true; /**< 刷新后把新图写入 RED，作为下一次局部刷新基准 */
+  };
+#endif /* XH_YMC400300_ENABLE_PARTIAL */
+
   explicit Driver_YMC400300_042EABMFGN_R(const Config &cfg);
   ~Driver_YMC400300_042EABMFGN_R() override;
   Driver_YMC400300_042EABMFGN_R(const Driver_YMC400300_042EABMFGN_R &) = delete;
@@ -91,6 +114,40 @@ class Driver_YMC400300_042EABMFGN_R : public XH::TEXT::v1::BitmapSink {
                   bool refresh = true);
   /** @brief 触发全屏刷新并等待 BUSY 释放（正常三色 OTP LUT，0xF7）。 */
   XH_Status Refresh();
+#if XH_YMC400300_ENABLE_PARTIAL
+  /**
+   * @brief 为 Mode2 局部刷新建立整屏 RED RAM 基准（上一帧黑白图）。
+   *
+   * 输入为 300 行×50 B 的 BW 平面（与 0x24 相同极性：1=白、0=黑），
+   * 只写 0x26 RED RAM，不改变当前屏幕内容。必须在正常全刷并保持上电后调用；
+   * 普通三色全刷会重新写两平面并使基准失效。
+   */
+  XH_Status PreparePartialBaseline(const uint8_t *bw_rows, uint32_t len);
+  /** @brief 逐行回调版基准写入；F103 无15KB空闲帧缓冲时直接按行生成旧帧。 */
+  using PartialRowProvider = bool (*)(void *ctx, uint16_t y, uint8_t *row, uint32_t row_bytes);
+  XH_Status PreparePartialBaseline(PartialRowProvider provider, void *ctx);
+  /**
+   * @brief 局部窗口刷新（Mode2 黑白，暂不承诺保留/更新红色像素）。
+   *
+   * @param x,y,w,h 区域；x 与 w 必须是 8 的倍数（SSD1683 X 按字节寻址），区域在屏内。
+   * @param bw_rows 新图按行连续存放，每行 w/8 字节，极性同 BW RAM（1=白、0=黑）；
+   *                row_stride=0 表示紧密排列，否则为每行起始字节间距。
+   * @param len bw_rows 缓冲区字节数，必须覆盖最后一行。
+   * @param options 更新控制参数；默认保持0x3C=05、0x21=00 00、0x22=DC、0x20。
+   *
+   * 调用前须 PreparePartialBaseline 成功。流程：写窗口内新 BW 数据 → 写 0x21 →
+   * 0x22 DC + 0x20 并等待 BUSY → 用同一新数据更新窗口内 RED 基准 → 恢复全屏地址窗。
+   * 实测本屏有效但15.25s，与全刷无性能差异；实验性功能默认不编译。
+   * 成功后仅保证黑白 Mode2 路径，红色内容需完整三色刷新恢复。
+   */
+  XH_Status RefreshPartial(uint16_t x, uint16_t y, uint16_t w, uint16_t h,
+                           const uint8_t *bw_rows, uint32_t len, uint32_t row_stride = 0u);
+  XH_Status RefreshPartial(uint16_t x, uint16_t y, uint16_t w, uint16_t h,
+                           const uint8_t *bw_rows, uint32_t len, uint32_t row_stride,
+                           const PartialOptions &options);
+  /** @brief 当前是否已建立局部刷新 RED 基准。 */
+  bool PartialBaselineReady() const { return partial_baseline_ready_; }
+#endif /* XH_YMC400300_ENABLE_PARTIAL */
   /** @brief 进入 SSD1683 深睡；下次 Init() 会硬件复位并重新初始化。 */
   XH_Status Sleep();
 
@@ -112,6 +169,7 @@ class Driver_YMC400300_042EABMFGN_R : public XH::TEXT::v1::BitmapSink {
   Driver_SSD1683 controller_;
   bool inited_ = false;
   bool asleep_ = false;
+  bool partial_baseline_ready_ = false;
   int8_t active_layer_ = -1;
   uint16_t rows_written_ = 0;
 };
