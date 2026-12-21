@@ -7,6 +7,7 @@
 - 面板初始化序列（复位、OTP 波形、窗口、数据入口、边框、内置温度传感器）；
 - 双 RAM 位平面颜色极性映射（黑/白/红或黄）；
 - 全屏清屏、刷新、深睡；
+- 0.2.0：1bpp 自定义点阵/图标/二维码与 2bpp 三色索引位图，逐行流式写两 RAM 平面，无帧缓冲；
 - 作为 `XH::TEXT::v1::BitmapSink`，被
   [`X-HiBer-Module-TextLib`](../X-HiBer-Module-TextLib) 的 `Terminal` 直接流式渲染。
 
@@ -131,6 +132,36 @@ display.Sleep();
 `WriteRow` 必须按 `y=0..299` 顺序调用，每次恰好 50 字节；少写一行 `EndLayer` 返回
 `XH_STATUS_SIZE_ERR`。`Commit(refresh)` 在所有层完整写入后调用，`refresh=true` 触发 `Refresh()`。
 
+## 图片与自定义点阵（0.2.0）
+
+`Driver_YMC400300_042EABMFGN_R::BitmapView` 是非拥有视图，数据通常为 Flash `const`，零拷贝：
+
+```cpp
+namespace Qr = XH::Assets::QrBilibili_BV1GJ411x7h7;
+const XH::EPD::v1::Driver_YMC400300_042EABMFGN_R::BitmapView qr{
+    Qr::kMono1, Qr::kSizePx, Qr::kSizePx, Qr::kStrideBytes,
+    XH::EPD::v1::Driver_YMC400300_042EABMFGN_R::BitmapFormat::Mono1};
+
+// 默认黑码白底、立即全刷；也可传 foreground/background 或 refresh=false
+display.DrawBitmap(56u, 6u, qr);
+```
+
+| 格式 | 每像素 | 编码 | 最小 stride |
+| --- | --- | --- | --- |
+| `Mono1` | 1bpp，MSB-left | bit1=foreground、bit0=background；两色可各选白/黑/红 | `ceil(width/8)` |
+| `Palette2` | 2bpp，MSB-left | `00`=白、`01`=黑、`10`=红/黄、`11`=保留（按黑）；三色自带，图像外白 | `ceil(width/4)` |
+
+- `(x,y)` 左上角可任意像素偏移，不要求 8 对齐；位图必须完整位于 400×300 内。
+- 内部只保留两行 `uint8_t[50]` 临时缓冲，逐行重建并分别流入 `0x24`/`0x26`；不需要15KB/30KB 帧缓冲。
+- `DrawBitmap` 会覆盖整个显示 RAM（Mono1 图像外涂 background，Palette2 图像外白），不是透明叠加；
+  若需文字+图片混排，可把整页预渲染成位图或另外生成带有图文的 Palette2 资源。
+- 默认 `refresh=true` 走正常三色 `0xF7` 全刷。错误：未初始化/休眠 `STATE_ERR`、正在 `BeginLayer` 流中 `BUSY`、
+  空指针/越界/未知格式/颜色 `ARG_ERR`、行跨距不足或乘法溢出 `SIZE_ERR`。
+- 本工程实拍例：`App/qr_bilibili_bv1gj411x7h7.hpp` 为 URL
+  `https://www.bilibili.com/video/BV1GJ411x7h7/` 的静态二维码（离线生成，固件构建不依赖 Python）：
+  QR Model2、ECC Q、版本4（33×33 模块）、4 模块静区、模块7px → **287×287**，10,332B Flash，
+  位于 `(56,6)`。已上板并由手机实测**清晰、可扫描出该 Bilibili URL**。
+
 ## 作为 TextLib 的流输出目标
 
 ```cpp
@@ -148,8 +179,8 @@ tty.Present(true);                                 // 流式写两平面 + 全�
 `Terminal` 只保存字符栅格（默认 `line_gap=1px`，8×8 字体 → 行距 9px → 50×33 栅格），不保存 30KB 位图。`Present()` 先渲染 Primary 逐行流入
 RAM 0x24，再渲染 Accent 逐行流入 RAM 0x26；栈上仅需一行 50 字节（TextLib 内部 80 字节上限）。
 典型 STM32F103C8T6 全镜像（本工程 App + 库 + HAL，Debug）：
-接入多尺寸驱动集并改用 TextLib 0.5.0 原生/CJK 字库与轻量后端后，本工程 Debug 为
-FLASH **46,164 B / 64 KB（70.44%，拉丁24px 51字符 + 中文16px 自动裁剪40字形两页）**，RAM **10,496 B / 20 KB（含 7.4KB 字符栅格）**；
+接入多尺寸驱动集并改用 TextLib 0.5.0 原生/CJK 字库、轻量后端及 0.2.0 图片 API/287×287 QR 后，本工程 Debug 为
+FLASH **58,356 B / 64 KB（89.04%，拉丁24px 51字符 + 中文16px 自动裁剪40字形 + QR 三页）**，RAM **10,496 B / 20 KB（含 7.4KB 字符栅格）**；
 具体数字随链接的驱动集略有变化，以主工程构建日志为准。
 
 注意：`Present(false)` 只写 RAM 不刷新玻璃；`Present(true)` 才调用 `Refresh()`。
@@ -176,6 +207,8 @@ FLASH **46,164 B / 64 KB（70.44%，拉丁24px 51字符 + 中文16px 自动裁�
 - 校验 Auto/Blocking DMA 选择、休眠与重新初始化；
 - 用真实 `Terminal` + `Present()` 输出 `"Hello RED"`，从捕获的 SPI 流反解 0x24/0x26 RAM，
   验证 H/e 黑字只进 Primary、R 红字只进 Accent、背景白与后续行空白。
+- 0.2.0 图片：逐屏验证 Mono1（非8对齐 x/非整字节宽/尾部 padding/两色映射/全屏背景）、
+  Palette2（00白/01黑/10红/11黑、行跨距）、原始双 RAM 极性、默认刷新 `F7`，以及格式/尺寸/跨距/忙/休眠错误。
 
 ```bash
 g++ -std=c++17 -Wall -Wextra -Wpedantic -Werror ^
@@ -183,8 +216,8 @@ g++ -std=c++17 -Wall -Wextra -Wpedantic -Werror ^
   -I../X-HiBer-Module-TextLib/include ^
   -I../X-HiBer-Driver-SSD1683/include -Iinclude ^
   -DXH_SSD1683_VERSION_STRING=\"0.1.0\" ^
-  -DXH_TEXTLIB_VERSION_STRING=\"0.1.0\" ^
-  -DXH_YMC400300_VERSION_STRING=\"0.1.0\" ^
+  -DXH_TEXTLIB_VERSION_STRING=\"0.5.0\" ^
+  -DXH_YMC400300_VERSION_STRING=\"0.2.0\" ^
   ../X-HiBer-Driver-SSD1683/src/xh_ssd1683.cpp ^
   ../X-HiBer-Module-TextLib/src/xh_textlib.cpp ^
   src/xh_driver_ymc400300_042eabmfgn_r.cpp tests/test_ymc400300.cpp ^

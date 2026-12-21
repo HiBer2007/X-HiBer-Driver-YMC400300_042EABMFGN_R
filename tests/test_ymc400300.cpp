@@ -196,6 +196,11 @@ bool AllEqual(const std::vector<uint8_t> &v, uint8_t value)
   return std::all_of(v.begin(), v.end(), [value](uint8_t b) { return b == value; });
 }
 
+bool RamBit(const std::vector<uint8_t> &ram, uint16_t x, uint16_t y)
+{
+  return ((ram[static_cast<uint32_t>(y) * 50u + (x >> 3)] >> (7u - (x & 7u))) & 1u) != 0u;
+}
+
 bool FindCommand(const std::vector<CmdEntry> &cmds, uint8_t command, std::vector<uint8_t> *data = nullptr)
 {
   for (const auto &c : cmds) {
@@ -490,6 +495,125 @@ void TestTerminalIntegration()
   CHECK(tty.Dirty() == false);
 }
 
+void TestBitmapRendering()
+{
+  Rig r;
+  Driver_YMC400300_042EABMFGN_R display(r.cfg);
+  const uint8_t mono[] = {
+      0xB0u, 0x80u, /* 10110000 10 padding */
+      0x4Du, 0xC0u, /* 01001101 11 padding */
+      0x00u, 0x00u};
+  const Driver_YMC400300_042EABMFGN_R::BitmapView mono_view{
+      mono, 10u, 3u, 2u, Driver_YMC400300_042EABMFGN_R::BitmapFormat::Mono1};
+  CHECK(display.DrawBitmap(13u, 27u, mono_view) == XH_STATUS_STATE_ERR);
+  CHECK(display.Init() == XH_STATUS_OK);
+  r.fake.xfers.clear();
+
+  /* 非8对齐位置、非整字节宽，前景黑/背景白；refresh=false 只写RAM。 */
+  CHECK(display.DrawBitmap(13u, 27u, mono_view, TextColor::Black, TextColor::White, false) ==
+        XH_STATUS_OK);
+  const std::vector<uint8_t> bw = CollectRam(r.fake, 0x24u);
+  const std::vector<uint8_t> red = CollectRam(r.fake, 0x26u);
+  CHECK(bw.size() == 15000u && red.size() == 15000u);
+  CHECK(AllEqual(red, 0x00u));
+  bool pixels_ok = true;
+  for (uint16_t sy = 0u; sy < 300u && pixels_ok; ++sy) {
+    for (uint16_t sx = 0u; sx < 400u; ++sx) {
+      bool ink = false;
+      if ((sx >= 13u) && (sx < 23u) && (sy >= 27u) && (sy < 30u)) {
+        const uint16_t lx = static_cast<uint16_t>(sx - 13u);
+        const uint16_t ly = static_cast<uint16_t>(sy - 27u);
+        ink = ((mono[ly * 2u + (lx >> 3)] >> (7u - (lx & 7u))) & 1u) != 0u;
+      }
+      if (RamBit(bw, sx, sy) != !ink) {
+        pixels_ok = false;
+        break;
+      }
+    }
+  }
+  CHECK(pixels_ok);
+  auto cmds = ParseCommands(r.fake);
+  CHECK(!FindCommand(cmds, 0x22u));
+
+  /* 自定义两色映射：bit1 → 红，bit0 → 黑；单像素位图验证RGB→双RAM极性与红覆盖。 */
+  const uint8_t one_pixel[] = {0x80u};
+  const Driver_YMC400300_042EABMFGN_R::BitmapView red_on_black{
+      one_pixel, 1u, 1u, 1u, Driver_YMC400300_042EABMFGN_R::BitmapFormat::Mono1};
+  r.fake.xfers.clear();
+  CHECK(display.DrawBitmap(399u, 299u, red_on_black, TextColor::Accent, TextColor::Black,
+                           false) == XH_STATUS_OK);
+  const auto bw2 = CollectRam(r.fake, 0x24u);
+  const auto red2 = CollectRam(r.fake, 0x26u);
+  CHECK(RamBit(bw2, 399u, 299u) && RamBit(red2, 399u, 299u)); /* 红: BW=1,RED=1 */
+  CHECK(!RamBit(bw2, 0u, 0u) && !RamBit(red2, 0u, 0u));       /* 黑底: 0,0 */
+
+  /* Palette2：2bpp MSB-left；00白、01黑、10红、11按黑。覆盖非对齐x与跨距填充。 */
+  const uint8_t palette[] = {
+      0x1Bu, 0x00u, /* row0 codes 0,1,2,3,0 (last byte only top2 bits) */
+      0x87u, 0x80u  /* row1 codes 2,0,1,3,2 */};
+  const Driver_YMC400300_042EABMFGN_R::BitmapView rgb_view{
+      palette, 5u, 2u, 2u, Driver_YMC400300_042EABMFGN_R::BitmapFormat::Palette2};
+  r.fake.xfers.clear();
+  CHECK(display.DrawBitmap(11u, 5u, rgb_view, TextColor::White, TextColor::Accent, false) ==
+        XH_STATUS_OK);
+  const auto bw3 = CollectRam(r.fake, 0x24u);
+  const auto red3 = CollectRam(r.fake, 0x26u);
+  static const uint8_t expected[2][5] = {{0u, 1u, 2u, 1u, 0u}, {2u, 0u, 1u, 1u, 2u}};
+  pixels_ok = true;
+  for (uint16_t sy = 0u; sy < 300u && pixels_ok; ++sy) {
+    for (uint16_t sx = 0u; sx < 400u; ++sx) {
+      uint8_t code = 0u;
+      if ((sx >= 11u) && (sx < 16u) && (sy >= 5u) && (sy < 7u)) {
+        const uint16_t lx = static_cast<uint16_t>(sx - 11u);
+        code = expected[sy - 5u][lx];
+      }
+      const bool want_bw = (code != 1u);          /* 白/红=1，黑=0 */
+      const bool want_red = (code == 2u);         /* 红=1 */
+      if ((RamBit(bw3, sx, sy) != want_bw) || (RamBit(red3, sx, sy) != want_red)) {
+        pixels_ok = false;
+        break;
+      }
+    }
+  }
+  CHECK(pixels_ok);
+
+  /* 默认 refresh=true 走正常三色全刷 F7；同时验证参数/尺寸/忙/休眠状态错误。 */
+  r.fake.xfers.clear();
+  r.fake.busy_until_ms = r.fake.now_ms + 10u;
+  CHECK(display.DrawBitmap(0u, 0u, mono_view, TextColor::Black, TextColor::White) ==
+        XH_STATUS_OK);
+  cmds = ParseCommands(r.fake);
+  std::vector<uint8_t> seq;
+  CHECK(FindCommand(cmds, 0x22u, &seq) && seq == std::vector<uint8_t>({0xF7u}));
+  CHECK(FindCommand(cmds, 0x20u));
+  CHECK(r.fake.now_ms >= r.fake.busy_until_ms);
+
+  Driver_YMC400300_042EABMFGN_R::BitmapView bad = mono_view;
+  bad.pixels = nullptr;
+  CHECK(display.DrawBitmap(0u, 0u, bad) == XH_STATUS_ARG_ERR);
+  bad = mono_view;
+  bad.width = 0u;
+  CHECK(display.DrawBitmap(0u, 0u, bad) == XH_STATUS_ARG_ERR);
+  bad = mono_view;
+  CHECK(display.DrawBitmap(391u, 0u, bad) == XH_STATUS_ARG_ERR);
+  bad = mono_view;
+  bad.stride = 1u;
+  CHECK(display.DrawBitmap(0u, 0u, bad) == XH_STATUS_SIZE_ERR);
+  bad = mono_view;
+  bad.format = static_cast<Driver_YMC400300_042EABMFGN_R::BitmapFormat>(9u);
+  CHECK(display.DrawBitmap(0u, 0u, bad) == XH_STATUS_ARG_ERR);
+  CHECK(display.DrawBitmap(0u, 0u, mono_view, static_cast<TextColor>(9u)) == XH_STATUS_ARG_ERR);
+  bad = rgb_view;
+  bad.stride = 1u;
+  CHECK(display.DrawBitmap(0u, 0u, bad) == XH_STATUS_SIZE_ERR);
+
+  CHECK(display.BeginLayer(BitmapLayer::Primary) == XH_STATUS_OK);
+  CHECK(display.DrawBitmap(0u, 0u, mono_view) == XH_STATUS_BUSY);
+  CHECK(display.EndLayer(BitmapLayer::Primary) == XH_STATUS_SIZE_ERR);
+  CHECK(display.Sleep() == XH_STATUS_OK);
+  CHECK(display.DrawBitmap(0u, 0u, mono_view) == XH_STATUS_STATE_ERR);
+}
+
 }  // namespace
 
 int main()
@@ -500,6 +624,7 @@ int main()
   TestDmaOptional();
   TestSleepWake();
   TestTerminalIntegration();
+  TestBitmapRendering();
   if (g_failures == 0) {
     std::printf("test_ymc400300: ALL PASS\n");
     return 0;

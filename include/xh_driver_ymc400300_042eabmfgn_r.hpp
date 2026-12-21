@@ -31,7 +31,7 @@
 #include "xh_textlib.hpp"
 
 #ifndef XH_YMC400300_VERSION_STRING
-#define XH_YMC400300_VERSION_STRING "0.1.0"
+#define XH_YMC400300_VERSION_STRING "0.2.0"
 #endif
 #ifndef XH_YMC400300_ENABLE_PARTIAL
 #define XH_YMC400300_ENABLE_PARTIAL 0
@@ -114,6 +114,44 @@ class Driver_YMC400300_042EABMFGN_R : public XH::TEXT::v1::BitmapSink {
                   bool refresh = true);
   /** @brief 触发全屏刷新并等待 BUSY 释放（正常三色 OTP LUT，0xF7）。 */
   XH_Status Refresh();
+  /** @brief 位图像素编码。所有位图均按行、每字节高位在前（MSB-left）。 */
+  enum class BitmapFormat : uint8_t {
+    Mono1 = 0,   /**< 1bpp：bit1=foreground，bit0=background；行跨距 ceil(w/8) */
+    Palette2 = 1 /**< 2bpp 三色索引：00=白、01=黑、10=红、11=黑；行跨距 ceil(w/4) */
+  };
+  /**
+   * @brief 非拥有位图视图（通常放在 Flash const 中，零拷贝）。
+   *
+   * @code
+   * static constexpr uint8_t kQr[] = {...};
+   * BitmapView v{kQr, 287u, 287u, 36u, BitmapFormat::Mono1};
+   * display.DrawBitmap(56u, 6u, v); // 黑码白底，默认立即全刷
+   * @endcode
+   *
+   * stride 可大于最小行字节数；每个像素在行内的索引始终从0开始（即使 stride
+   * 有尾部填充）。Palette2 的第三个代码为保留值，按黑色处理。
+   */
+  struct BitmapView {
+    const uint8_t *pixels = nullptr;
+    uint16_t width = 0u;
+    uint16_t height = 0u;
+    uint32_t stride = 0u; /**< 行间距（字节），必须≥该格式一行的最小字节数 */
+    BitmapFormat format = BitmapFormat::Mono1;
+  };
+  /**
+   * @brief 将位图绘制到屏幕并铺满其余区域（无帧缓冲、逐行直接流式写两平面）。
+   *
+   * Mono1 可把 bit1/bit0 分别映射到任意两色 foreground/background（白/黑/红），
+   * Palette2 自带三色像素（忽略 foreground/background，图像外始终白色）。
+   * 位图左上角在 (x,y)，可任意像素偏移（不要求 8 对齐），必须完整位于 400×300
+   * 屏内。调用会覆盖整个显示 RAM；refresh=true 时以正常三色 OTP 全刷(0xF7)。
+   * 适合启动图、二维码、自定义点阵图标；不适合在现有文字上透明叠加（无读回）。
+   * 未初始化/休眠返回 STATE_ERR，忙碌返回 BUSY，参数/尺寸返回 ARG_ERR/SIZE_ERR。
+   */
+  XH_Status DrawBitmap(uint16_t x, uint16_t y, const BitmapView &bitmap,
+                       XH::TEXT::v1::TextColor foreground = XH::TEXT::v1::TextColor::Black,
+                       XH::TEXT::v1::TextColor background = XH::TEXT::v1::TextColor::White,
+                       bool refresh = true);
 #if XH_YMC400300_ENABLE_PARTIAL
   /**
    * @brief 为 Mode2 局部刷新建立整屏 RED RAM 基准（上一帧黑白图）。

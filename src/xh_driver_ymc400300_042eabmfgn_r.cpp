@@ -17,6 +17,41 @@ bool IsOk(XH_Status status)
   return status == XH_STATUS_OK;
 }
 
+bool IsKnownTextColor(XH::TEXT::v1::TextColor color)
+{
+  return (color == XH::TEXT::v1::TextColor::Black) ||
+         (color == XH::TEXT::v1::TextColor::White) ||
+         (color == XH::TEXT::v1::TextColor::Accent);
+}
+
+/* 将一个屏幕像素写入两个 400px 宽的 RAM 行（MSB-left，每行50字节）。
+   BW(0x24)：白=1/黑=0；RED(0x26)：彩色=1。红像素令 BW=1、RED=1。 */
+void PaintPixel(uint8_t *bw_row, uint8_t *red_row, uint16_t x,
+                XH::TEXT::v1::TextColor color)
+{
+  const uint8_t mask = static_cast<uint8_t>(0x80u >> (x & 7u));
+  const uint32_t index = x >> 3;
+  if (color == XH::TEXT::v1::TextColor::Black) {
+    bw_row[index] &= static_cast<uint8_t>(~mask);
+  } else {
+    bw_row[index] |= mask;
+  }
+  if (color == XH::TEXT::v1::TextColor::Accent) {
+    red_row[index] |= mask;
+  } else {
+    red_row[index] &= static_cast<uint8_t>(~mask);
+  }
+}
+
+void FillSolidRow(uint8_t *bw_row, uint8_t *red_row, uint32_t row_bytes,
+                  XH::TEXT::v1::TextColor color)
+{
+  for (uint32_t i = 0; i < row_bytes; ++i) {
+    bw_row[i] = (color == XH::TEXT::v1::TextColor::Black) ? 0x00u : 0xFFu;
+    red_row[i] = (color == XH::TEXT::v1::TextColor::Accent) ? 0xFFu : 0x00u;
+  }
+}
+
 }  // namespace
 
 Driver_YMC400300_042EABMFGN_R::Driver_YMC400300_042EABMFGN_R(const Config &cfg)
@@ -159,6 +194,115 @@ XH_Status Driver_YMC400300_042EABMFGN_R::Refresh()
     return XH_STATUS_BUSY;
   }
   return controller_.Refresh(cfg_.refresh_sequence, cfg_.refresh_timeout_ms);
+}
+
+XH_Status Driver_YMC400300_042EABMFGN_R::DrawBitmap(
+    uint16_t x, uint16_t y, const BitmapView &bitmap,
+    XH::TEXT::v1::TextColor foreground, XH::TEXT::v1::TextColor background,
+    bool refresh)
+{
+  partial_baseline_ready_ = false;
+  if (!inited_ || asleep_) {
+    return XH_STATUS_STATE_ERR;
+  }
+  if (active_layer_ >= 0) {
+    return XH_STATUS_BUSY;
+  }
+  if ((bitmap.pixels == nullptr) || (bitmap.width == 0u) || (bitmap.height == 0u) ||
+      (bitmap.width > kWidth) || (bitmap.height > kHeight) ||
+      (static_cast<uint32_t>(x) + bitmap.width > kWidth) ||
+      (static_cast<uint32_t>(y) + bitmap.height > kHeight)) {
+    return XH_STATUS_ARG_ERR;
+  }
+  const bool mono = (bitmap.format == BitmapFormat::Mono1);
+  const bool palette = (bitmap.format == BitmapFormat::Palette2);
+  if (!mono && !palette) {
+    return XH_STATUS_ARG_ERR;
+  }
+  if (mono && (!IsKnownTextColor(foreground) || !IsKnownTextColor(background))) {
+    return XH_STATUS_ARG_ERR;
+  }
+  const uint32_t min_stride = mono
+      ? (static_cast<uint32_t>(bitmap.width) + 7u) / 8u
+      : (static_cast<uint32_t>(bitmap.width) + 3u) / 4u; /* 2bpp: ceil(w/4) */
+  if (bitmap.stride < min_stride) {
+    return XH_STATUS_SIZE_ERR;
+  }
+  /* 防止 height*stride 溢出；本屏最大 400×300，远低于 32 位范围。 */
+  if (bitmap.stride > (0xFFFFFFFFu / bitmap.height)) {
+    return XH_STATUS_SIZE_ERR;
+  }
+
+  auto build_row = [&](uint16_t sy, uint8_t *bw_row, uint8_t *red_row) {
+    if (palette) {
+      for (uint32_t i = 0; i < kRamWidthBytes; ++i) {
+        bw_row[i] = 0xFFu; /* Palette2 图像外为白色 */
+        red_row[i] = 0x00u;
+      }
+    } else {
+      FillSolidRow(bw_row, red_row, kRamWidthBytes, background);
+    }
+    if ((sy < y) || (sy >= static_cast<uint16_t>(y + bitmap.height))) {
+      return;
+    }
+    const uint8_t *src = bitmap.pixels + static_cast<uint32_t>(sy - y) * bitmap.stride;
+    if (mono) {
+      for (uint16_t bx = 0u; bx < bitmap.width; ++bx) {
+        const bool ink = ((src[bx >> 3] >> (7u - (bx & 7u))) & 1u) != 0u;
+        PaintPixel(bw_row, red_row, static_cast<uint16_t>(x + bx),
+                   ink ? foreground : background);
+      }
+    } else {
+      for (uint16_t bx = 0u; bx < bitmap.width; ++bx) {
+        const uint8_t packed = src[bx >> 2];
+        const uint8_t code = static_cast<uint8_t>((packed >> (6u - 2u * (bx & 3u))) & 0x03u);
+        XH::TEXT::v1::TextColor color = XH::TEXT::v1::TextColor::White;
+        if ((code == 1u) || (code == 3u)) {
+          color = XH::TEXT::v1::TextColor::Black;
+        } else if (code == 2u) {
+          color = XH::TEXT::v1::TextColor::Accent;
+        }
+        PaintPixel(bw_row, red_row, static_cast<uint16_t>(x + bx), color);
+      }
+    }
+  };
+
+  auto write_plane = [&](uint8_t command, bool send_red) -> XH_Status {
+    XH_Status st = controller_.SetDataEntryMode(0x03u);
+    if (!IsOk(st)) {
+      return st;
+    }
+    st = controller_.SetRamArea(0u, static_cast<uint8_t>(kRamWidthBytes - 1u),
+                                0u, static_cast<uint16_t>(kHeight - 1u));
+    if (!IsOk(st)) {
+      return st;
+    }
+    st = controller_.BeginStream(command);
+    if (!IsOk(st)) {
+      return st;
+    }
+    uint8_t bw_row[kRamWidthBytes];
+    uint8_t red_row[kRamWidthBytes];
+    for (uint16_t sy = 0u; sy < kHeight; ++sy) {
+      build_row(sy, bw_row, red_row);
+      st = controller_.StreamData(send_red ? red_row : bw_row, kRamWidthBytes);
+      if (!IsOk(st)) {
+        (void)controller_.EndStream();
+        return st;
+      }
+    }
+    return controller_.EndStream();
+  };
+
+  XH_Status status = write_plane(0x24u, false);
+  if (!IsOk(status)) {
+    return status;
+  }
+  status = write_plane(0x26u, true);
+  if (!IsOk(status)) {
+    return status;
+  }
+  return refresh ? Refresh() : XH_STATUS_OK;
 }
 
 #if XH_YMC400300_ENABLE_PARTIAL

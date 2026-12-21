@@ -11,7 +11,7 @@
 # -----------------------------------------------------------------------------
 cmake_minimum_required(VERSION 3.20)
 
-project(X-HiBer-Driver-YMC400300_042EABMFGN_R VERSION 0.1.0 LANGUAGES CXX)
+project(X-HiBer-Driver-YMC400300_042EABMFGN_R VERSION 0.2.0 LANGUAGES CXX)
 
 set(XH_YMC400300_LIB_TYPE "OBJECT" CACHE STRING "library type: OBJECT or STATIC")
 set_property(CACHE XH_YMC400300_LIB_TYPE PROPERTY STRINGS OBJECT STATIC)
